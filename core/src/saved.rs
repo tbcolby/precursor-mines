@@ -11,7 +11,7 @@ pub struct Saved {
     pub difficulty: Difficulty,
     /// Best time in seconds per difficulty (beginner, intermediate, expert).
     pub best: [Option<u32>; 3],
-    /// Finished games and wins per difficulty. Missing in records written before 0.3.
+    /// Finished games and wins per difficulty. Missing in older records.
     #[serde(default)]
     pub played: [u32; 3],
     #[serde(default)]
