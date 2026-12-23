@@ -69,6 +69,17 @@ pub enum GameState {
     Lost,
 }
 
+/// What [`Minefield::chord`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chord {
+    /// Dug at least one neighbour (which may have been a mine).
+    Opened,
+    /// The number and the flags around it differ; nothing changed.
+    FlagsDontMatch { need: u8, have: u8 },
+    /// Not an open number, or nothing left to dig around it.
+    Nothing,
+}
+
 #[derive(Debug, Clone)]
 pub struct Minefield {
     pub width: usize,
@@ -144,6 +155,13 @@ impl Minefield {
         for &i in &pool[..k] {
             self.cells[i].content = CellContent::Mine;
         }
+        self.count_neighbours();
+        self.game_state = GameState::Playing;
+        Ok(())
+    }
+
+    /// Write the adjacent-mine count into every cell that isn't a mine.
+    fn count_neighbours(&mut self) {
         for y in 0..self.height {
             for x in 0..self.width {
                 if !self.is_mine(x, y) {
@@ -152,8 +170,6 @@ impl Minefield {
                 }
             }
         }
-        self.game_state = GameState::Playing;
-        Ok(())
     }
 
     pub fn neighbors(&self, x: usize, y: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -176,6 +192,12 @@ impl Minefield {
         if self.game_state != GameState::Playing || self.cell(x, y).state != CellState::Hidden {
             return Ok(false);
         }
+        self.open(x, y);
+        Ok(true)
+    }
+
+    /// Open a hidden cell of a game in play: lose on a mine, otherwise flood and check for the win.
+    fn open(&mut self, x: usize, y: usize) {
         match self.cell(x, y).content {
             CellContent::Mine => {
                 self.cell_mut(x, y).state = CellState::Revealed;
@@ -188,7 +210,52 @@ impl Minefield {
                 self.check_win();
             }
         }
-        Ok(true)
+    }
+
+    /// Dig every unflagged neighbour of an open number, once as many flags as the number touch it.
+    /// As in the desktop game, a wrong flag means digging up a real mine.
+    pub fn chord(&mut self, x: usize, y: usize) -> Chord {
+        let CellContent::Empty(n @ 1..) = self.cell(x, y).content else { return Chord::Nothing };
+        if self.game_state != GameState::Playing || self.cell(x, y).state != CellState::Revealed {
+            return Chord::Nothing;
+        }
+        let around: Vec<_> = self.neighbors(x, y).collect();
+        let hidden: Vec<_> = around.iter().copied().filter(|&(a, b)| self.cell(a, b).state == CellState::Hidden).collect();
+        if hidden.is_empty() {
+            return Chord::Nothing;
+        }
+        let flags = around.iter().filter(|&&(a, b)| self.cell(a, b).state == CellState::Flagged).count();
+        if flags != n as usize {
+            return Chord::FlagsDontMatch { need: n, have: flags as u8 };
+        }
+        // a mine first, so the losing square is the one shown even if a flood would have come before it
+        let first_mine = hidden.iter().copied().find(|&(a, b)| self.is_mine(a, b));
+        for (a, b) in first_mine.into_iter().chain(hidden) {
+            if self.game_state == GameState::Playing && self.cell(a, b).state == CellState::Hidden {
+                self.open(a, b);
+            }
+        }
+        Chord::Opened
+    }
+
+    /// Squares without a mine that are still closed.
+    pub fn safe_left(&self) -> usize { (self.width * self.height - self.mine_count).saturating_sub(self.cells_revealed) }
+
+    /// A small field half way through a game, for the menu picture. Always the same.
+    pub fn demo() -> Self {
+        let mut f = Self::with_size(12, 5, 0, Difficulty::Beginner);
+        for (x, y) in [(2, 0), (0, 1), (10, 1), (3, 4), (8, 4), (11, 3), (9, 0), (1, 3)] {
+            f.cell_mut(x, y).content = CellContent::Mine;
+            f.mine_count += 1;
+        }
+        f.count_neighbours();
+        f.game_state = GameState::Playing;
+        f.flood_reveal(5, 2);
+        for (x, y) in [(2, 0), (9, 0), (3, 4)] {
+            f.toggle_flag(x, y);
+        }
+        (f.cursor_x, f.cursor_y) = (8, 4);
+        f
     }
 
     /// Open `(x, y)` and, for zeros, everything connected. Iterative, so big boards can't overflow
@@ -483,5 +550,49 @@ mod tests {
         assert_eq!(f.mine_count, 7);
         f.place_mines(0, 0, &mut XorShift(1)).unwrap();
         assert_eq!(mines_of(&f).len(), 7);
+    }
+
+    #[test]
+    fn chord_opens_the_rest_only_when_the_flags_match() {
+        let mut f = board(5, 5, &[(0, 0), (4, 4)]);
+        f.reveal(1, 1, &mut Broken).unwrap();
+        assert_eq!(f.chord(1, 1), Chord::FlagsDontMatch { need: 1, have: 0 });
+        assert_eq!(f.cells_revealed, 1);
+        f.toggle_flag(0, 0);
+        assert_eq!(f.chord(1, 1), Chord::Opened);
+        assert_eq!(f.game_state, GameState::Won, "the flood from the neighbours clears the board");
+        assert_eq!(f.chord(1, 1), Chord::Nothing, "the game is over");
+    }
+
+    #[test]
+    fn chord_on_a_wrong_flag_digs_up_the_mine() {
+        let mut f = board(5, 5, &[(0, 0), (4, 4)]);
+        f.reveal(1, 1, &mut Broken).unwrap();
+        f.toggle_flag(2, 2);
+        assert_eq!(f.chord(1, 1), Chord::Opened);
+        assert_eq!((f.game_state, f.death_cell), (GameState::Lost, Some((0, 0))));
+        assert!(f.is_wrong_flag(2, 2));
+    }
+
+    #[test]
+    fn chord_does_nothing_on_closed_blank_or_finished_cells() {
+        let mut f = board(6, 6, &[(3, 0), (3, 1), (3, 2), (3, 3), (3, 4), (3, 5)]);
+        assert_eq!(f.chord(2, 2), Chord::Nothing, "closed");
+        f.reveal(0, 0, &mut Broken).unwrap();
+        assert_eq!(f.chord(0, 0), Chord::Nothing, "blank");
+        assert_eq!(f.safe_left(), 12);
+        for y in 0..6 {
+            f.toggle_flag(3, y);
+        }
+        assert_eq!(f.chord(2, 2), Chord::Nothing, "every neighbour is open or flagged");
+    }
+
+    #[test]
+    fn demo_board_is_in_play_and_shows_flags_and_numbers() {
+        let f = Minefield::demo();
+        assert_eq!(f.game_state, GameState::Playing);
+        assert_eq!(f.flags_placed, 3);
+        assert!(f.cells_revealed > 15 && f.safe_left() > 0);
+        assert!((0..f.height).all(|y| (0..f.width).all(|x| f.cell(x, y).state != CellState::Flagged || f.is_mine(x, y))));
     }
 }

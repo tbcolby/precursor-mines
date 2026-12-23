@@ -105,32 +105,63 @@ pub fn digit_rects(n: u8, cs: i32) -> Vec<Rect> {
 }
 
 fn flag_rects(cs: i32) -> Vec<Rect> {
-    let u = (cs / 8).max(1);
-    let (px, top, bot) = (cs / 2 - u / 2, cs / 5, cs * 3 / 4);
-    vec![
-        (px, top, px + u - 1, bot),                          // pole
-        (px + u, top, px + u + (cs / 4).max(2) - 1, top + (cs / 4).max(2) - 1), // cloth
-        (px - u * 2, bot + 1, px + u * 3 - 1, bot + u),      // base
-    ]
+    let u = (cs / 10).max(1);
+    let (top, bot) = (cs / 6, cs - 2 - cs / 6);
+    let h = ((bot - top) * 3 / 5).max(3); // height of the cloth
+    let w = (cs * 2 / 5).max(3);
+    let px = (cs - w - u) / 2;
+    let mut out = vec![(px, top, px + u - 1, bot), ((px - u).max(1), bot - u + 1, px + u * 3 - 1, bot)]; // pole, foot
+    // a pennant: rows widen to the middle and narrow again
+    for i in 0..h {
+        let d = (2 * i + 1 - h).abs();
+        out.push((px + u, top + i, px + u + (w * (h - d) / h).max(1) - 1, top + i));
+    }
+    out
 }
 
-fn mine_rects(cs: i32) -> Vec<Rect> {
-    let m = cs / 2;
-    let r = (cs / 6).max(1); // body half size
-    let arm = (cs / 3).max(2);
-    vec![
-        (m - r, m - r, m + r, m + r),
-        (m - arm, m, m + arm, m),
-        (m, m - arm, m, m + arm),
-    ]
+/// A round mine with eight spikes. `hole` is the glint, drawn in the opposite colour.
+fn mine_rects(cs: i32) -> (Vec<Rect>, Rect) {
+    let m = (cs - 1) / 2;
+    let r = (cs / 4).max(1);
+    let arm = (cs * 2 / 5).max(2).min(m);
+    let t = (cs / 24).max(0); // half thickness of the spikes
+    let mut out = vec![(m - arm, m - t, m + arm, m + t), (m - t, m - arm, m + t, m + arm)];
+    for dy in -r..=r {
+        let mut dx = r;
+        while dx > 0 && dx * dx + dy * dy > r * r + r / 2 {
+            dx -= 1;
+        }
+        out.push((m - dx, m + dy, m + dx, m + dy));
+    }
+    let d = arm * 3 / 4;
+    if cs >= 14 {
+        out.extend([(-1, -1), (1, -1), (-1, 1), (1, 1)].map(|(a, b)| (m + a * d - t, m + b * d - t, m + a * d + t, m + b * d + t)));
+    }
+    let g = (r / 3).max(1);
+    (out, (m - r / 2, m - r / 2, m - r / 2 + g - 1, m - r / 2 + g - 1))
 }
 
 fn cross_rects(cs: i32) -> Vec<Rect> {
     let (a, b) = (2, cs - 3);
-    (0..=(b - a)).flat_map(|i| [(a + i, a + i, a + i, a + i), (b - i, a + i, b - i, a + i)]).collect()
+    let t = i32::from(cs >= 14); // 2 px strokes where there is room
+    (0..=(b - a - t)).flat_map(|i| [(a + i, a + i, a + i + t, a + i), (b - i - t, a + i, b - i, a + i)]).collect()
 }
 
-/// The layered rectangles of a cell. The cursor is a 1 px frame: light on a dark cell, dark on a light one.
+/// `r` without the part `hole` covers (at most four pieces).
+fn cut(r: Rect, hole: Rect) -> Vec<Rect> {
+    let (x0, y0, x1, y1) = r;
+    let (hx0, hy0, hx1, hy1) = (hole.0.max(x0), hole.1.max(y0), hole.2.min(x1), hole.3.min(y1));
+    if hx0 > hx1 || hy0 > hy1 {
+        return vec![r];
+    }
+    [(x0, y0, x1, hy0 - 1), (x0, hy1 + 1, x1, y1), (x0, hy0, hx0 - 1, hy1), (hx1 + 1, hy0, x1, hy1)]
+        .into_iter()
+        .filter(|p| p.0 <= p.2 && p.1 <= p.3)
+        .collect()
+}
+
+/// The layered rectangles of a cell. The cursor is a frame (2 px where it fits): light on a dark cell,
+/// dark on a light one. Open cells carry a dot in the corner, so the grid can still be read there.
 pub fn cell_ops(v: Visual, cs: i32, cursor: bool) -> Vec<(u8, Rect)> {
     let last = cs - 1;
     let mut ops: Vec<(u8, Rect)> = vec![(LIGHT_BODY, (0, 0, last, last))];
@@ -143,19 +174,29 @@ pub fn cell_ops(v: Visual, cs: i32, cursor: bool) -> Vec<(u8, Rect)> {
         Visual::Hidden => {}
         Visual::Flag => ops.extend(flag_rects(cs).into_iter().map(|r| (LIGHT_DETAIL, r))),
         Visual::Number(n) => ops.extend(digit_rects(n, cs).into_iter().map(|r| (DARK_DETAIL, r))),
-        Visual::Mine => ops.extend(mine_rects(cs).into_iter().map(|r| (DARK_DETAIL, r))),
-        Visual::Boom => ops.extend(mine_rects(cs).into_iter().map(|r| (LIGHT_DETAIL, r))),
+        // Layers only go light over dark up to DARK_DETAIL, so a dark mine keeps its glint by leaving it out.
+        Visual::Mine => {
+            let (body, hole) = mine_rects(cs);
+            ops.extend(body.into_iter().flat_map(|r| cut(r, hole)).map(|r| (DARK_DETAIL, r)));
+        }
+        Visual::Boom => {
+            let (body, hole) = mine_rects(cs);
+            ops.extend(body.into_iter().map(|r| (LIGHT_DETAIL, r)));
+            ops.push((DARK_DETAIL, hole));
+        }
         Visual::WrongFlag => ops.extend(cross_rects(cs).into_iter().map(|r| (DARK_DETAIL, r))),
     }
+    if !dark_cell {
+        ops.push((DARK_DETAIL, (last, last, last, last)));
+    }
     if cursor {
-        let (layer, e) = if dark_cell { (LIGHT_DETAIL, last - 1) } else { (DARK_DETAIL, last) };
-        let o = if dark_cell { 1 } else { 0 };
-        let e = e - if dark_cell { 1 } else { 0 };
+        let (layer, o, e) = if dark_cell { (LIGHT_DETAIL, 1, last - 2) } else { (DARK_DETAIL, 0, last) };
+        let t = i32::from(cs >= 14);
         ops.extend([
-            (layer, (o, o, e, o)),
-            (layer, (o, e, e, e)),
-            (layer, (o, o + 1, o, e - 1)),
-            (layer, (e, o + 1, e, e - 1)),
+            (layer, (o, o, e, o + t)),
+            (layer, (o, e - t, e, e)),
+            (layer, (o, o + t + 1, o + t, e - t - 1)),
+            (layer, (e - t, o + t + 1, e, e - t - 1)),
         ]);
     }
     ops

@@ -11,10 +11,15 @@ pub struct Saved {
     pub difficulty: Difficulty,
     /// Best time in seconds per difficulty (beginner, intermediate, expert).
     pub best: [Option<u32>; 3],
+    /// Finished games and wins per difficulty. Missing in records written before 0.3.
+    #[serde(default)]
+    pub played: [u32; 3],
+    #[serde(default)]
+    pub won: [u32; 3],
 }
 
 impl Default for Saved {
-    fn default() -> Self { Self { version: VERSION, difficulty: Difficulty::Beginner, best: [None; 3] } }
+    fn default() -> Self { Self { version: VERSION, difficulty: Difficulty::Beginner, best: [None; 3], played: [0; 3], won: [0; 3] } }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -27,8 +32,16 @@ pub enum LoadError {
 impl Saved {
     pub fn best(&self, d: Difficulty) -> Option<u32> { self.best[d.index()] }
 
+    /// Record a loss.
+    pub fn record_loss(&mut self, d: Difficulty) { self.played[d.index()] = self.played[d.index()].saturating_add(1); }
+
+    /// `(won, played)`.
+    pub fn tally(&self, d: Difficulty) -> (u32, u32) { (self.won[d.index()], self.played[d.index()]) }
+
     /// Record a win. `true` if it is a new best.
     pub fn record(&mut self, d: Difficulty, secs: u32) -> bool {
+        self.played[d.index()] = self.played[d.index()].saturating_add(1);
+        self.won[d.index()] = self.won[d.index()].saturating_add(1);
         let slot = &mut self.best[d.index()];
         if slot.is_none_or(|b| secs < b) {
             *slot = Some(secs);
@@ -87,5 +100,18 @@ mod tests {
         s.version = 9;
         assert_eq!(Saved::from_bytes(&s.to_bytes()), Err(LoadError::Newer(9)));
         assert_eq!(Saved::from_bytes(b"[]"), Err(LoadError::Parse));
+    }
+
+    #[test]
+    fn tally_counts_wins_and_losses_and_old_records_still_load() {
+        let mut s = Saved::default();
+        s.record(Difficulty::Expert, 200);
+        s.record_loss(Difficulty::Expert);
+        s.record_loss(Difficulty::Beginner);
+        assert_eq!((s.tally(Difficulty::Expert), s.tally(Difficulty::Beginner)), ((1, 2), (0, 1)));
+        // exactly what 0.2 wrote
+        let old = br#"{"version":1,"difficulty":"Intermediate","best":[12,null,null]}"#;
+        let o = Saved::from_bytes(old).unwrap();
+        assert_eq!((o.best(Difficulty::Beginner), o.tally(Difficulty::Beginner)), (Some(12), (0, 0)));
     }
 }
