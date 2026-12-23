@@ -1,7 +1,8 @@
 //! The minefield.
 
 use crate::{Entropy, EntropyError};
-use precursor_appkit_core::entropy::below;
+use crate::solver;
+use precursor_appkit_core::entropy::{below, pick};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +95,14 @@ pub struct Minefield {
     pub cursor_y: usize,
     /// The mine that was stepped on.
     pub death_cell: Option<(usize, usize)>,
+    /// The daily board of this day, counted from 1970.
+    pub day: Option<u32>,
+    /// Hints asked for and mines taken back. A time only counts with none.
+    pub helped: u8,
 }
+
+/// Boards tried before settling for one that needs a guess. Not seen to happen.
+const MAX_REPAIRS: usize = 3000;
 
 impl Minefield {
     pub fn new(difficulty: Difficulty) -> Self {
@@ -117,7 +125,93 @@ impl Minefield {
             cursor_x: w / 2,
             cursor_y: h / 2,
             death_cell: None,
+            day: None,
+            helped: 0,
         }
+    }
+
+    /// An empty daily board; see [`crate::daily::board`].
+    pub(crate) fn daily(w: usize, h: usize, mines: usize, day: u32) -> Self {
+        Self { day: Some(day), ..Self::with_size(w, h, mines, Difficulty::Intermediate) }
+    }
+
+    /// What to call the board.
+    pub fn name(&self) -> &'static str { if self.day.is_some() { "Today's board" } else { self.difficulty.label() } }
+
+    /// Set the mines by hand.
+    pub fn set_mines(&mut self, mines: &[(usize, usize)]) {
+        for c in &mut self.cells {
+            c.content = CellContent::Empty(0);
+        }
+        for &(x, y) in mines {
+            self.cell_mut(x, y).content = CellContent::Mine;
+        }
+        self.mine_count = self.cells.iter().filter(|c| c.content == CellContent::Mine).count();
+        self.count_neighbours();
+        self.game_state = GameState::Playing;
+    }
+
+    /// Lay the mines so that the board can be finished from `(x, y)` by thinking alone.
+    ///
+    /// A random layout is played through by the [`solver`](crate::solver). Where it gets
+    /// stuck, one mine from the edge of the open part is moved somewhere out of sight,
+    /// and it starts again. That takes a few tries, where drawing whole boards until one
+    /// works would take hundreds on Expert.
+    pub fn lay<E: Entropy + ?Sized>(&mut self, x: usize, y: usize, e: &mut E) -> Result<(), EntropyError> {
+        self.place_mines(x, y, e)?;
+        for n in 1..=MAX_REPAIRS {
+            let mut trial = self.clone();
+            trial.cells.iter_mut().for_each(|c| c.state = CellState::Hidden);
+            trial.cells_revealed = 0;
+            trial.flood_reveal(x, y);
+            if solver::finish(&mut trial) {
+                return Ok(());
+            }
+            if n % 100 == 0 {
+                self.place_mines(x, y, e)?;
+                continue;
+            }
+            let shut = |i: usize| trial.cells[i].state == CellState::Hidden;
+            let edge = |i: usize| self.neighbors(i % self.width, i / self.width).any(|(a, b)| !shut(self.idx(a, b)));
+            let near = |i: usize| (i % self.width).abs_diff(x) <= 1 && (i / self.width).abs_diff(y) <= 1;
+            let all = 0..self.cells.len();
+            let mines: Vec<usize> = all.clone().filter(|&i| shut(i) && self.cells[i].content == CellContent::Mine).collect();
+            let from: Vec<usize> = mines.iter().copied().filter(|&i| edge(i)).collect();
+            let free: Vec<usize> = all.filter(|&i| shut(i) && self.cells[i].content != CellContent::Mine && !near(i)).collect();
+            let hidden: Vec<usize> = free.iter().copied().filter(|&i| !edge(i)).collect();
+            let from = if from.is_empty() { mines } else { from };
+            let to = if hidden.is_empty() { free } else { hidden };
+            if from.is_empty() || to.is_empty() {
+                self.place_mines(x, y, e)?;
+                continue;
+            }
+            let (a, b) = (*pick(e, &from)?, *pick(e, &to)?);
+            self.cells[a].content = CellContent::Empty(0);
+            self.cells[b].content = CellContent::Mine;
+            self.count_neighbours();
+        }
+        Ok(())
+    }
+
+    /// Open one square known to be safe, and nothing else changes hands.
+    pub(crate) fn open_safe(&mut self, x: usize, y: usize) {
+        if !self.is_mine(x, y) {
+            self.flood_reveal(x, y);
+        }
+    }
+
+    /// Take back the dig that lost the game.
+    pub fn take_back(&mut self) -> bool {
+        if self.game_state != GameState::Lost {
+            return false;
+        }
+        for c in self.cells.iter_mut().filter(|c| c.content == CellContent::Mine && c.state == CellState::Revealed) {
+            c.state = CellState::Hidden;
+        }
+        self.death_cell = None;
+        self.game_state = GameState::Playing;
+        self.helped = self.helped.saturating_add(1);
+        true
     }
 
     fn idx(&self, x: usize, y: usize) -> usize { y * self.width + x }
@@ -187,7 +281,7 @@ impl Minefield {
             if self.cell(x, y).state != CellState::Hidden {
                 return Ok(false); // a flagged first click must not place mines or start play
             }
-            self.place_mines(x, y, e)?;
+            self.lay(x, y, e)?;
         }
         if self.game_state != GameState::Playing || self.cell(x, y).state != CellState::Hidden {
             return Ok(false);
@@ -295,7 +389,7 @@ impl Minefield {
         }
     }
 
-    fn check_win(&mut self) {
+    pub(crate) fn check_win(&mut self) {
         let safe = self.width * self.height - self.mine_count;
         if self.game_state == GameState::Playing && self.cells_revealed >= safe {
             self.game_state = GameState::Won;
@@ -392,7 +486,7 @@ mod tests {
     fn placement_is_uniform_over_the_pool() {
         // 5x5 board, 3 mines, click in the corner: pool = 25 - 4 = 21 cells. Each should get 3/21.
         let mut e = XorShift(99);
-        let mut hits = vec![0u32; 25];
+        let mut hits = [0u32; 25];
         let n = 21_000;
         for _ in 0..n {
             let mut f = Minefield::with_size(5, 5, 3, Difficulty::Beginner);

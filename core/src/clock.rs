@@ -20,6 +20,9 @@ impl Clock {
         self.started = true;
     }
 
+    /// A game kept from before, `ms` in. Stands still until [`resume`](Self::resume).
+    pub fn kept(ms: u64) -> Self { Self { acc_ms: ms, since: None, started: true } }
+
     pub fn is_started(&self) -> bool { self.started }
 
     pub fn is_running(&self) -> bool { self.since.is_some() }
@@ -42,9 +45,12 @@ impl Clock {
 
     pub fn elapsed_ms(&self, now: u64) -> u64 { self.acc_ms + self.since.map_or(0, |s| now.saturating_sub(s)) }
 
-    /// Whole seconds, shown as 000-999.
-    pub fn secs(&self, now: u64) -> u32 { (self.elapsed_ms(now) / 1000).min(999) as u32 }
+    /// Whole seconds, up to 99:59.
+    pub fn secs(&self, now: u64) -> u32 { (self.elapsed_ms(now) / 1000).min(5999) as u32 }
 }
+
+/// "1:05".
+pub fn show(secs: u32) -> String { format!("{}:{:02}", secs / 60, secs % 60) }
 
 #[cfg(test)]
 mod tests {
@@ -77,12 +83,16 @@ mod tests {
     }
 
     #[test]
-    fn caps_at_999_and_survives_clock_going_backwards() {
+    fn caps_and_survives_clock_going_backwards() {
         let mut c = Clock::default();
         c.start(1_000);
-        assert_eq!(c.secs(5_000_000), 999);
+        assert_eq!(c.secs(50_000_000), 5999);
         assert_eq!(c.secs(10), 0, "saturating");
         c.reset();
         assert!(!c.is_started() && c.secs(7) == 0);
+        let mut c = Clock::kept(65_000);
+        assert_eq!((c.secs(1), show(c.secs(1))), (65, "1:05".into()));
+        c.resume(500);
+        assert_eq!(c.secs(2_500), 67);
     }
 }

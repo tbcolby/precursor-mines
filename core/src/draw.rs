@@ -30,6 +30,8 @@ pub enum Visual {
     Boom,
     /// A flag on a safe cell, shown after a loss.
     WrongFlag,
+    /// What a mine turns into when the board is won.
+    Flower,
 }
 
 /// The visual of one cell of `f`.
@@ -38,6 +40,7 @@ pub fn visual(f: &Minefield, x: usize, y: usize) -> Visual {
     match (c.state, c.content) {
         (CellState::Hidden, _) => Visual::Hidden,
         (CellState::Flagged, _) if f.is_wrong_flag(x, y) => Visual::WrongFlag,
+        (CellState::Flagged, _) if f.game_state == GameState::Won => Visual::Flower,
         (CellState::Flagged, _) => Visual::Flag,
         (CellState::Revealed, CellContent::Mine) => {
             if f.death_cell == Some((x, y)) {
@@ -59,6 +62,7 @@ pub fn signature(v: Visual, cursor: bool) -> u8 {
         Visual::Mine => 11,
         Visual::Boom => 12,
         Visual::WrongFlag => 13,
+        Visual::Flower => 14,
     };
     base | if cursor { 0x80 } else { 0 }
 }
@@ -119,6 +123,28 @@ fn flag_rects(cs: i32) -> Vec<Rect> {
     out
 }
 
+/// Four round petals and a leaf or two, and the dark eye in the middle.
+fn flower_rects(cs: i32) -> (Vec<Rect>, Rect) {
+    let m = (cs - 1) / 2;
+    let r = (cs / 6).max(1);
+    let mut out = Vec::new();
+    for (a, b) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+        let (px, py) = (m + a * r * 3 / 2, m + b * r * 3 / 2);
+        for dy in -r..=r {
+            let mut dx = r;
+            while dx > 0 && dx * dx + dy * dy > r * r + r / 2 {
+                dx -= 1;
+            }
+            out.push((px - dx, py + dy, px + dx, py + dy));
+        }
+    }
+    let e = r / 2;
+    (out, (m - e, m - e, m + e, m + e))
+}
+
+/// A flower on its own, dark on paper: the picture of a day solved. `(dark, light)`.
+pub fn flower(cs: i32) -> (Vec<Rect>, Rect) { flower_rects(cs) }
+
 /// A round mine with eight spikes. `hole` is the glint, drawn in the opposite colour.
 fn mine_rects(cs: i32) -> (Vec<Rect>, Rect) {
     let m = (cs - 1) / 2;
@@ -165,7 +191,7 @@ fn cut(r: Rect, hole: Rect) -> Vec<Rect> {
 pub fn cell_ops(v: Visual, cs: i32, cursor: bool) -> Vec<(u8, Rect)> {
     let last = cs - 1;
     let mut ops: Vec<(u8, Rect)> = vec![(LIGHT_BODY, (0, 0, last, last))];
-    let dark_cell = matches!(v, Visual::Hidden | Visual::Flag | Visual::Boom);
+    let dark_cell = matches!(v, Visual::Hidden | Visual::Flag | Visual::Boom | Visual::Flower);
     if dark_cell {
         // 1 px gap on the right and bottom keeps cells distinct
         ops.push((DARK_BODY, (0, 0, last - 1, last - 1)));
@@ -173,6 +199,11 @@ pub fn cell_ops(v: Visual, cs: i32, cursor: bool) -> Vec<(u8, Rect)> {
     match v {
         Visual::Hidden => {}
         Visual::Flag => ops.extend(flag_rects(cs).into_iter().map(|r| (LIGHT_DETAIL, r))),
+        Visual::Flower => {
+            let (petals, eye) = flower_rects(cs);
+            ops.extend(petals.into_iter().map(|r| (LIGHT_DETAIL, r)));
+            ops.push((DARK_DETAIL, eye));
+        }
         Visual::Number(n) => ops.extend(digit_rects(n, cs).into_iter().map(|r| (DARK_DETAIL, r))),
         // Layers only go light over dark up to DARK_DETAIL, so a dark mine keeps its glint by leaving it out.
         Visual::Mine => {
@@ -241,7 +272,7 @@ mod tests {
                 for cursor in [false, true] {
                     for (layer, (x0, y0, x1, y1)) in cell_ops(v, cs, cursor) {
                         assert!(layer < LAYERS);
-                        assert!(x0 >= 0 && y0 >= 0 && x1 <= cs - 1 && y1 <= cs - 1, "cs={cs} {v:?} cursor={cursor}: {x0},{y0},{x1},{y1}");
+                        assert!(x0 >= 0 && y0 >= 0 && x1 < cs && y1 < cs, "cs={cs} {v:?} cursor={cursor}: {x0},{y0},{x1},{y1}");
                         assert!(x0 <= x1 && y0 <= y1, "cs={cs} {v:?}: empty rect {x0},{y0},{x1},{y1}");
                     }
                 }
@@ -314,8 +345,8 @@ mod tests {
         f.game_state = GameState::Playing;
         let mut drawn = vec![0xFFu8; 16];
         assert_eq!(changed_cells(&f, &drawn).len(), 16, "first draw is everything");
-        for i in 0..16 {
-            drawn[i] = current_signature(&f, i);
+        for (i, d) in drawn.iter_mut().enumerate() {
+            *d = current_signature(&f, i);
         }
         assert!(changed_cells(&f, &drawn).is_empty());
         let before = (f.cursor_x, f.cursor_y);
