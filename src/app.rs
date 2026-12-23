@@ -5,7 +5,7 @@ use gam::menu::{PixelColor, Point};
 use gam::GlyphStyle;
 use mines_core::clock::Clock;
 use mines_core::draw::{cell_ops, cell_size, changed_cells, current_signature, visual, LAYERS};
-use mines_core::field::{Difficulty, GameState, Minefield};
+use mines_core::field::{CellState, Chord, Difficulty, GameState, Minefield};
 use mines_core::saved::{LoadError, Saved};
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
@@ -183,7 +183,7 @@ impl App {
     fn abandon(&mut self, to: Abandon) {
         if self.in_progress() && self.pending != Some(to) {
             self.pending = Some(to);
-            self.status = "Game in progress: press again to abandon it".into();
+            self.status = "Give up this game? Press it again.".into();
             return;
         }
         self.pending = None;
@@ -228,6 +228,24 @@ impl App {
 
     fn dig(&mut self) {
         let (x, y) = (self.field.cursor_x, self.field.cursor_y);
+        match self.field.cell(x, y).state {
+            CellState::Hidden => {}
+            CellState::Flagged => {
+                self.status = "Flagged. F takes the flag off.".into();
+                return;
+            }
+            CellState::Revealed => {
+                match self.field.chord(x, y) {
+                    Chord::Opened => self.settle(),
+                    Chord::FlagsDontMatch { need, have } if have < need => {
+                        self.status = format!("Flag {} more around this {need} first.", need - have);
+                    }
+                    Chord::FlagsDontMatch { need, .. } => self.status = format!("Too many flags around this {need}."),
+                    Chord::Nothing => {}
+                }
+                return;
+            }
+        }
         let was_ready = self.field.game_state == GameState::Ready;
         let now = self.now();
         match self.field.reveal(x, y, &mut self.trng) {
@@ -243,23 +261,33 @@ impl App {
                 return;
             }
         }
+        self.settle();
+    }
+
+    /// After a dig: stop the clock, record the result and say so if the game just ended.
+    fn settle(&mut self) {
+        let now = self.now();
+        let d = self.field.difficulty;
         match self.field.game_state {
             GameState::Won => {
                 self.clock.pause(now);
                 let secs = self.clock.secs(now);
-                let best = self.saved.record(self.field.difficulty, secs);
-                if best {
-                    self.dirty = true;
-                    self.save();
-                }
-                self.status = format!("You win! {secs}s{}", if best { " (best)" } else { "" });
+                let first = self.saved.best(d).is_none();
+                let best = self.saved.record(d, secs);
+                self.status = match (best, first) {
+                    (true, false) => format!("You win! {secs} s, a new best."),
+                    _ => format!("You win! Every mine found in {secs} s."),
+                };
             }
             GameState::Lost => {
                 self.clock.pause(now);
-                self.status = "Boom. Enter or R for a new game".into();
+                self.saved.record_loss(d);
+                self.status = "Boom! That was a mine.".into();
             }
-            _ => {}
+            _ => return,
         }
+        self.dirty = true;
+        self.save();
     }
 
     // --------------------------------------------------------------- lifecycle
@@ -310,15 +338,37 @@ impl App {
         let s = &self.screen;
         s.clear();
         let top = s.header("Minesweeper");
-        let bottom = s.footer("Enter start · 1-3 · H best times · ⌫ exit");
+        let bottom = s.footer("Enter start · 1-3 · H best times · Backspace exit");
         let items: Vec<String> = Difficulty::ALL
             .iter()
             .map(|d| {
                 let (w, h, m) = d.params();
-                format!("{}  {}x{}, {} mines", d.label(), w, h, m)
+                let best = self.saved.best(*d).map(|t| format!(", best {t} s")).unwrap_or_default();
+                format!("{}  {}x{}, {} mines{}", d.label(), w, h, m, best)
             })
             .collect();
-        s.list(top, bottom, &items, &self.menu);
+        let row = s.line_height(GlyphStyle::Regular) + 4;
+        let list_end = top + row * items.len() as isize + 2;
+        s.list(top, list_end, &items, &self.menu);
+
+        // A small field part way through, then the rules.
+        let demo = Minefield::demo();
+        let cs = ((s.size().x - 2 * 12) / demo.width as isize).min(26);
+        let (ox, oy) = ((s.size().x - cs * demo.width as isize) / 2, list_end + 12);
+        let mut y = oy + cs * demo.height as isize + 12;
+        if y + 60 < bottom {
+            let all: Vec<usize> = (0..demo.width * demo.height).collect();
+            draw_cells(s, &demo, &all, cs as i32, ox, oy);
+        } else {
+            y = oy;
+        }
+        for line in [
+            "Open every square that has no mine under it.",
+            "A number says how many mines touch that square, corners included.",
+            "Flag the mines with F. When a number has all its flags, Enter on it opens the rest around it.",
+        ] {
+            y = s.para(y, bottom, GlyphStyle::Regular, line) + 2;
+        }
         if !self.status.is_empty() {
             s.para(bottom - 30, bottom, GlyphStyle::Small, &self.status);
         }
@@ -330,13 +380,19 @@ impl App {
         s.clear();
         let top = s.header("Best times");
         let bottom = s.footer("Any key: back");
-        let mut y = top;
+        let mut y = top + 4;
         for d in Difficulty::ALL {
+            let (won, played) = self.saved.tally(d);
             let t = match self.saved.best(d) {
-                Some(secs) => format!("{secs} s"),
-                None => "-".to_string(),
+                Some(secs) => format!("Best {secs} s"),
+                None => "Not won yet".to_string(),
             };
-            y = s.para(y, bottom, GlyphStyle::Regular, &format!("{}: {}", d.label(), t));
+            let games = match played {
+                0 => "no games played".to_string(),
+                n => format!("won {won} of {n}"),
+            };
+            y = s.para(y, bottom, GlyphStyle::Bold, d.label());
+            y = s.para(y, bottom, GlyphStyle::Regular, &format!("{t}, {games}")) + 10;
         }
         self.full_redraw = true;
     }
@@ -358,20 +414,33 @@ impl App {
         s.fill(Point::new(0, 0), Point::new(size.x - 1, h + 2), PixelColor::Light);
         let secs = self.clock.secs(self.tt.elapsed_ms());
         self.last_secs = secs;
-        let line = if self.status.is_empty() {
-            format!("Mines {:03}   {}   {:03}", self.field.mines_remaining().max(0), self.field.difficulty.label(), secs)
-        } else {
-            self.status.clone()
-        };
+        let line = format!("Mines {:03}   {}   {:03}", self.field.mines_remaining().max(0), self.field.difficulty.label(), secs);
         s.text_in(Point::new(4, 2), Point::new(size.x - 4, h + 2), GlyphStyle::Bold, &line);
+
+        // Under the board: what just happened, and what to do next.
+        let (cs, _, oy) = self.geometry();
         let hint_h = s.line_height(GlyphStyle::Small);
-        s.fill(Point::new(0, size.y - hint_h - 3), Point::new(size.x - 1, size.y - 1), PixelColor::Light);
-        s.text_in(
-            Point::new(4, size.y - hint_h - 2),
-            Point::new(size.x - 4, size.y - 1),
-            GlyphStyle::Small,
-            "Enter dig · F flag · R new · ⌫ menu",
-        );
+        let (y0, y1) = (oy + (self.field.height as i32 * cs) as isize + 3, size.y - hint_h - 4);
+        s.fill(Point::new(0, y0), Point::new(size.x - 1, size.y - 1), PixelColor::Light);
+        let over = matches!(self.field.game_state, GameState::Won | GameState::Lost);
+        let left = self.field.safe_left();
+        let plural = if left == 1 { "" } else { "s" };
+        let (won, played) = self.saved.tally(self.field.difficulty);
+        let (first, second) = match self.field.game_state {
+            GameState::Ready => ("Dig anywhere to start.".to_string(), "The first square is always safe.".to_string()),
+            GameState::Playing => (format!("{left} safe square{plural} to go"), String::new()),
+            GameState::Won => (String::new(), format!("Best {} s. Won {won} of {played}.", self.saved.best(self.field.difficulty).unwrap_or(secs))),
+            GameState::Lost => (String::new(), format!("{left} safe square{plural} not opened. Won {won} of {played}.")),
+        };
+        let first = if self.status.is_empty() { first } else { self.status.clone() };
+        if y1 - y0 >= 20 {
+            let y = s.para(y0 + 4, y1, GlyphStyle::Bold, &first);
+            if !second.is_empty() {
+                s.para(y, y1, GlyphStyle::Regular, &second);
+            }
+        }
+        let keys = if over { "Enter new game · Backspace menu" } else { "Enter dig · F flag · R new · Backspace menu" };
+        s.text_in(Point::new(4, size.y - hint_h - 2), Point::new(size.x - 4, size.y - 1), GlyphStyle::Small, keys);
     }
 
     fn draw_game(&mut self) {
@@ -381,29 +450,38 @@ impl App {
             self.screen.clear();
             self.drawn = vec![0xFF; cells];
             self.full_redraw = false;
+            // the board's edge, so opened squares at the side still look like part of it
+            let (w, h) = (self.field.width as isize * cs as isize, self.field.height as isize * cs as isize);
+            self.screen.frame(Point::new((ox - 1).max(0), oy - 1), Point::new(ox + w, oy + h), 1);
         }
         self.draw_status();
 
-        // Only cells whose picture changed, batched into one call per layer.
+        // Only cells whose picture changed.
         let changed = changed_cells(&self.field, &self.drawn);
-        let mut layers: Vec<Vec<(Point, Point)>> = vec![Vec::new(); LAYERS as usize];
-        for &i in &changed {
-            let (cx, cy) = (i % self.field.width, i / self.field.width);
-            let (bx, by) = (ox + cx as isize * cs as isize, oy + cy as isize * cs as isize);
-            let cursor = (cx, cy) == (self.field.cursor_x, self.field.cursor_y) && self.field.game_state != GameState::Lost;
-            for (layer, (x0, y0, x1, y1)) in cell_ops(visual(&self.field, cx, cy), cs, cursor) {
-                layers[layer as usize].push((
-                    Point::new(bx + x0 as isize, by + y0 as isize),
-                    Point::new(bx + x1 as isize, by + y1 as isize),
-                ));
-            }
+        draw_cells(&self.screen, &self.field, &changed, cs, ox, oy);
+        for i in changed {
             self.drawn[i] = current_signature(&self.field, i);
         }
-        for (n, rects) in layers.into_iter().enumerate() {
-            if !rects.is_empty() {
-                let color = if n % 2 == 0 { PixelColor::Light } else { PixelColor::Dark };
-                self.screen.fill_rects(rects, color);
-            }
+    }
+}
+
+/// Draw cells `which` of `f` with its corner at `(ox, oy)`, one batched call per layer.
+fn draw_cells(s: &Screen, f: &Minefield, which: &[usize], cs: i32, ox: isize, oy: isize) {
+    let mut layers: Vec<Vec<(Point, Point)>> = vec![Vec::new(); LAYERS as usize];
+    for &i in which {
+        let (cx, cy) = (i % f.width, i / f.width);
+        let (bx, by) = (ox + cx as isize * cs as isize, oy + cy as isize * cs as isize);
+        let cursor = (cx, cy) == (f.cursor_x, f.cursor_y) && f.game_state != GameState::Lost;
+        for (layer, (x0, y0, x1, y1)) in cell_ops(visual(f, cx, cy), cs, cursor) {
+            layers[layer as usize].push((
+                Point::new(bx + x0 as isize, by + y0 as isize),
+                Point::new(bx + x1 as isize, by + y1 as isize),
+            ));
+        }
+    }
+    for (n, rects) in layers.into_iter().enumerate() {
+        if !rects.is_empty() {
+            s.fill_rects(rects, if n % 2 == 0 { PixelColor::Light } else { PixelColor::Dark });
         }
     }
 }
